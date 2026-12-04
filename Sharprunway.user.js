@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         GeoFS Runway & Taxiway Sharpener Only
+// @name         GeoFS Runway Sharpener Only (Offline CSP-Safe)
 // @author       Sulayman Jahangir
 // @namespace    https://github.com
-// @version      2.7
-// @description  Preserves HD satellite tire marks & numbers while sharpening runway/taxiway lines
+// @version      3.0
+// @description  Sharpens HD runway imagery and draws crisp vector runway outlines & centerlines offline
 // @match        https://www.geo-fs.com/geofs.php*
 // @run-at       document-idle
 // @grant        none
@@ -12,8 +12,7 @@
 (function() {
     'use strict';
 
-    const fetchedAreas = [];
-    const drawnWays = new Set();
+    const drawnRunways = new Set();
 
     const badge = document.createElement('div');
     badge.style.cssText = 'position:fixed;top:8px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.8);color:#0f0;font:11px monospace;padding:4px 8px;border-radius:4px;z-index:999999;pointer-events:none;';
@@ -27,10 +26,11 @@
         }
 
         const viewer = geofs.api.viewer;
-        // Force HD imagery tiles to load at highest sharpness down the runway
+        // Force HD imagery tiles to load at maximum sharpness down the runway
         viewer.scene.globe.maximumScreenSpaceError = 1.2;
 
-        badge.textContent = 'RwySharpener: Connected! Scanning...';
+        badge.textContent = 'RwySharpener: Active (HD + Crisp Lines)';
+        setTimeout(() => { badge.style.display = 'none'; }, 4000);
 
         setInterval(() => {
             const loc = geofs.aircraft.instance.llaLocation;
@@ -40,110 +40,71 @@
             const lon = loc[1];
             const userPos = Cesium.Cartesian3.fromDegrees(lon, lat);
 
-            const alreadyFetched = fetchedAreas.some(pos => Cesium.Cartesian3.distance(userPos, pos) < 12000);
-            if (!alreadyFetched) {
-                fetchedAreas.push(userPos);
-                fetchAirportVectors(viewer, lat, lon);
-            }
+            // Search GeoFS's internal runway/navigation database (works 100% offline)
+            const runwayList = geofs.runways || (geofs.nav && geofs.nav.runways) || {};
+
+            Object.entries(runwayList).forEach(([id, rwy]) => {
+                if (!rwy || !rwy.location || drawnRunways.has(id)) return;
+
+                const rwyPos = Cesium.Cartesian3.fromDegrees(rwy.location[1], rwy.location[0]);
+                if (Cesium.Cartesian3.distance(userPos, rwyPos) <= 25000) {
+                    drawCrispRunwayOutline(viewer, rwy);
+                    drawnRunways.add(id);
+                }
+            });
         }, 3000);
     }
 
-    function fetchAirportVectors(viewer, lat, lon) {
-        badge.textContent = 'RwySharpener: Fetching airport lines...';
-        const delta = 0.12;
-        const bbox = `${lat - delta},${lon - delta},${lat + delta},${lon + delta}`;
-        const query = `[out:json][timeout:15];(way["aeroway"="runway"](${bbox});way["aeroway"="taxiway"](${bbox});way["aeroway"="taxilane"](${bbox}););out body;>;out skel qt;`;
+    function drawCrispRunwayOutline(viewer, rwy) {
+        const rLat = rwy.location[0];
+        const rLon = rwy.location[1];
+        const headingRad = Cesium.Math.toRadians(rwy.heading || 0);
+        const halfL = (rwy.length || 2500) / 2;
+        const halfW = (rwy.width || 45) / 2;
 
-        const endpoints = [
-            'https://private.coffee' + encodeURIComponent(query),
-            'https://overpass-api.de' + encodeURIComponent(query)
-        ];
+        const metersPerDegLat = 111320;
+        const metersPerDegLon = 111320 * Math.cos(Cesium.Math.toRadians(rLat));
+        const cosH = Math.cos(headingRad);
+        const sinH = Math.sin(headingRad);
 
-        function tryFetch(index) {
-            if (index >= endpoints.length) {
-                badge.style.color = '#ff5555';
-                badge.textContent = 'RwySharpener: OSM blocked by CSP';
-                return;
-            }
-
-            fetch(endpoints[index])
-                .then(res => {
-                    if (!res.ok) throw new Error('HTTP ' + res.status);
-                    return res.json();
-                })
-                .then(data => {
-                    const count = renderAirportVectors(viewer, data);
-                    badge.style.color = '#0f0';
-                    badge.textContent = `RwySharpener: Sharpened ${count} ways`;
-                    setTimeout(() => { badge.style.display = 'none'; }, 5000);
-                })
-                .catch(() => tryFetch(index + 1));
+        function offset(forward, right) {
+            const dNorth = forward * cosH - right * sinH;
+            const dEast = forward * sinH + right * cosH;
+            return [
+                rLon + (dEast / metersPerDegLon),
+                rLat + (dNorth / metersPerDegLat)
+            ];
         }
 
-        tryFetch(0);
-    }
+        const p1 = offset(halfL, -halfW);
+        const p2 = offset(halfL, halfW);
+        const p3 = offset(-halfL, halfW);
+        const p4 = offset(-halfL, -halfW);
 
-    function renderAirportVectors(viewer, data) {
-        if (!data || !data.elements) return 0;
-
-        const nodes = {};
-        data.elements.forEach(el => {
-            if (el.type === 'node') nodes[el.id] = [el.lon, el.lat];
-        });
-
-        let added = 0;
-        data.elements.forEach(el => {
-            if (el.type !== 'way' || !el.nodes || drawnWays.has(el.id)) return;
-            drawnWays.add(el.id);
-
-            const coords = [];
-            el.nodes.forEach(nodeId => {
-                if (nodes[nodeId]) coords.push(...nodes[nodeId]);
-            });
-            if (coords.length < 4) return;
-
-            const positions = Cesium.Cartesian3.fromDegreesArray(coords);
-            const type = el.tags && el.tags.aeroway;
-
-            if (type === 'runway') {
-                // Transparent fill with crisp white runway outline so real tire marks & numbers show through
-                viewer.entities.add({
-                    corridor: {
-                        positions: positions,
-                        width: parseFloat(el.tags.width) || 45,
-                        material: Cesium.Color.TRANSPARENT,
-                        outline: true,
-                        outlineColor: Cesium.Color.WHITE.withAlpha(0.85),
-                        classificationType: Cesium.ClassificationType.TERRAIN
-                    }
-                });
-                // Crisp White Dashed Centerline
-                viewer.entities.add({
-                    polyline: {
-                        positions: positions,
-                        width: 2,
-                        material: new Cesium.PolylineDashMaterialProperty({
-                            color: Cesium.Color.WHITE.withAlpha(0.85),
-                            dashLength: 28.0
-                        }),
-                        clampToGround: true
-                    }
-                });
-                added++;
-            } else if (type === 'taxiway' || type === 'taxilane') {
-                // Crisp Yellow Taxiway Centerline only (keeps real HD asphalt & markings visible)
-                viewer.entities.add({
-                    polyline: {
-                        positions: positions,
-                        width: 2,
-                        material: Cesium.Color.fromCssColorString('#f5c518').withAlpha(0.9),
-                        clampToGround: true
-                    }
-                });
-                added++;
+        // Crisp White Runway Edge Box (transparent center so real tire marks & numbers show through)
+        viewer.entities.add({
+            polyline: {
+                positions: Cesium.Cartesian3.fromDegreesArray([...p1, ...p2, ...p3, ...p4, ...p1]),
+                width: 2,
+                material: Cesium.Color.WHITE.withAlpha(0.8),
+                clampToGround: true
             }
         });
-        return added;
+
+        // Crisp White Dashed Centerline
+        const cStart = offset(halfL * 0.94, 0);
+        const cEnd = offset(-halfL * 0.94, 0);
+        viewer.entities.add({
+            polyline: {
+                positions: Cesium.Cartesian3.fromDegreesArray([...cStart, ...cEnd]),
+                width: 2,
+                material: new Cesium.PolylineDashMaterialProperty({
+                    color: Cesium.Color.WHITE.withAlpha(0.85),
+                    dashLength: 28.0
+                }),
+                clampToGround: true
+            }
+        });
     }
 
     initSharpener();
